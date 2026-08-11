@@ -178,7 +178,7 @@ export function createPublicationServer({ publicationStore, releaseRoot, log }) 
   // A successful local AF_UNIX connection is sufficient transport access on
   // this single-developer host. The exact request contract and generation CAS,
   // not peer UID/group/socket mode, are the protocol boundary.
-  const server = net.createServer((socket) => {
+  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     socket.setEncoding('utf8');
     let body = '';
     socket.on('data', (chunk) => {

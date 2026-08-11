@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
 import {
+  createPublicationServer,
   handlePublicationRequest,
 } from '../edge/devcoordinator-edge.mjs';
 import { createEdgePublicationClient } from '../edge/publication-client.mjs';
@@ -22,6 +24,19 @@ import {
 const DIGEST = 'a'.repeat(64);
 const CLI = new URL('../edge/publication-cli.mjs', import.meta.url).pathname;
 const execFileAsync = promisify(execFile);
+
+function rawPublicationExchange(socketPath, body) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ path: socketPath });
+    let response = '';
+    socket.setEncoding('utf8');
+    socket.setTimeout(1_000, () => socket.destroy(new Error('publication fixture timed out')));
+    socket.once('connect', () => socket.end(body));
+    socket.on('data', (chunk) => { response += chunk; });
+    socket.once('error', reject);
+    socket.once('end', () => resolve(response));
+  });
+}
 
 async function fixture() {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'edge-publication-'));
@@ -328,6 +343,63 @@ test('local publication boundary describes and atomically adopts exact next gene
     publicationStore: store,
     releaseRoot: value.releaseRoot,
   }), /request contract is invalid/);
+});
+
+test('publication Unix transport returns delayed success and rejection responses after client half-close', async (t) => {
+  const value = await fixture();
+  t.after(() => fsp.rm(value.root, { recursive: true, force: true }));
+  const first = sealPublication(value.publication, { releaseRoot: value.releaseRoot });
+  await atomicWriteEnvelope(value.file, first, { validation: { releaseRoot: value.releaseRoot } });
+  const store = new PublicationStore({
+    file: value.file,
+    validation: { releaseRoot: value.releaseRoot },
+  });
+  await store.loadInitial();
+
+  const warnings = [];
+  const server = createPublicationServer({
+    publicationStore: store,
+    releaseRoot: value.releaseRoot,
+    log: { warn: (message, detail) => warnings.push({ message, detail }) },
+  });
+  const socketPath = path.join(value.root, 'publish.sock');
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
+  t.after(() => new Promise((resolve) => {
+    if (!server.listening) return resolve();
+    server.close(resolve);
+  }));
+
+  const client = createEdgePublicationClient({
+    socketPath,
+    releaseRoot: value.releaseRoot,
+    timeoutMs: 1_000,
+  });
+  const described = await client.describe();
+  assert.equal(described.payload_sha256, first.payload_sha256);
+
+  const candidate = structuredClone(described.publication);
+  candidate.generation = 2;
+  candidate.published_at = '2026-07-28T00:05:00.000Z';
+  candidate.routes.app.title = 'Transport adopted';
+  const adopted = await client.adopt(candidate, {
+    expectedPayloadSha256: described.payload_sha256,
+  });
+  assert.equal(adopted.generation, 2);
+  assert.equal(store.current().routes.app.title, 'Transport adopted');
+
+  const rejectedBody = await rawPublicationExchange(
+    socketPath,
+    `${JSON.stringify({ schema_version: 1, operation: 'describe', unexpected: true })}\n`,
+  );
+  assert.notEqual(rejectedBody, '');
+  assert.deepEqual(JSON.parse(rejectedBody), {
+    ok: false,
+    error: 'publication request contract is invalid',
+  });
+  assert.equal(warnings.length, 1);
 });
 
 test('publication client requires only a reachable Unix socket and bounded transport options', async (t) => {
